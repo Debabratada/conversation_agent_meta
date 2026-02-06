@@ -1,0 +1,1874 @@
+Authenticator -
+
+# Import necessary libraries
+from fastapi import FastAPI, HTTPException  
+from pydantic import BaseModel, EmailStr  
+from fastapi import FastAPI, Depends, HTTPException, APIRouter
+from services.user_authenticator import *  
+
+# Initialize an APIRouter instance to handle user authentication.  
+router = APIRouter()  
+
+# Define a Pydantic model for the user auth input request payload.  
+class UserAccessRequest(BaseModel):  
+    user_id: EmailStr 
+    app_name: str 
+    app_instance: str   
+
+# Define a POST endpoint for checking user access and authorization
+@router.post("/authenticate", tags=["User Authenticator"],
+             summary="Check for User Authentication", response_description="User Access Status.")  
+async def check_access(request: UserAccessRequest):  
+    """ Endpoint to handle user authentication. """
+    try:
+        result = get_user_access_status(request.user_id, request.app_name, request.app_instance)  
+    except Exception as e:
+        raise HTTPException(status_code=500, detail="Error checking access") 
+    return {"status": result}  
+
+chat endpoint -
+
+# Import necessary libraries 
+from services.conversation_controller import chat_assistant 
+from fastapi.responses import StreamingResponse  
+from fastapi import HTTPException, status, APIRouter  
+from utils.session_manager import get_user_session , get_profile_name
+  
+# Initialize an APIRouter instance to handle chat-related routes.  
+router = APIRouter()   
+    
+# Define a POST endpoint for the chat interaction with the GenAI Assistant.  
+@router.post("/chat", tags=["Chat Assistant"], summary="Chat with GenAI Assistant", response_description="Chat response from LLMs.") 
+async def chat(user_input: str, session_id: str):  
+    """ Endpoint to handle chat interactions with the GenAI Assistant. """  
+    try:
+        user_session = get_user_session(session_id)
+        profile_name=get_profile_name(session_id)
+        response = chat_assistant(user_input, user_session,profile_name)  
+        return StreamingResponse(response, media_type="text/event-stream") 
+        # Return the response from the chat_assistant service in a JSON-compatible format.
+         
+    except ValueError as ve:  
+        user_session.session_logger.log_error(f"ERROR: (CHAT API) HTTP_400_BAD_REQUEST: {str(ve)}")
+        # Handle specific known errors, such as validation issues  
+        raise HTTPException(  
+            status_code=status.HTTP_400_BAD_REQUEST,  
+            detail=str(ve)  
+        )        
+    except Exception as e:  
+        user_session.session_logger.log_error(f"ERROR: (CHAT API) HTTP_500_INTERNAL_SERVER_ERROR: An unexpected error occurred: {e}")
+        # Raise a generic HTTPException to send a generic error response  
+        raise HTTPException(  
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,  
+            detail="An unexpected error occurred."  
+        )  
+
+
+conversation manager -
+
+# Import necessary libraries
+from clients.conversation_manager_client import *    
+from fastapi import FastAPI, HTTPException, Depends, APIRouter, Request, status  
+from fastapi.responses import JSONResponse  
+from pydantic import BaseModel  
+from services.data_vectorizer import *  
+from utils.session_manager import get_user_session, delete_user_session
+  
+# Initialize an APIRouter instance to handle conversation-related routes.  
+router = APIRouter()  
+  
+# Define a Pydantic model for the conversation input request payload.  
+class ConversationInput(BaseModel):  
+    user_id: str       
+    session_id: str    
+
+# Define a POST endpoint for retrieving historic conversation for a user session.  
+@router.post("/get_conversation",  
+             tags=["Conversations"],  # Tag used for grouping endpoints in the API docs  
+             summary="Get historic conversation for a user session.",  # Short summary of the endpoint  
+             response_description="Conversation history.")  # Description of the response  
+async def get_conversations(session_id: str):  
+    """ Endpoint to retrieve the conversation history for a given user session. """  
+    try:
+        user_session = get_user_session(session_id)
+        # Initialize the ConversationManagerClient with the user_id and session_id.  
+        conversation_manager = user_session.conversation_manager_client  
+        # Check if there is an existing cache for the conversation.  
+        if conversation_manager.check_existing_cache():  
+            # Retrieve the conversation messages from the cache.  
+            response = conversation_manager.get_conversation_messages()  
+        else:  
+            # If no cache exists, return an empty list.  
+            response = []  
+        # Return the conversation history in a JSON-compatible format.  
+        return {"message": response}  
+    except ValueError as ve:  
+        user_session.session_logger.log_error(f"ERROR: (GET CONV) HTTP_400_BAD_REQUEST: {str(ve)}")  
+        raise HTTPException(  
+            status_code=status.HTTP_400_BAD_REQUEST,  
+            detail=str(ve)  
+        )  
+    except Exception as e:  
+        user_session.session_logger.log_error(f"ERROR: (GET CONV) HTTP_500_INTERNAL_SERVER_ERROR: An unexpected error occurred: {e}")  
+        raise HTTPException(  
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,  
+            detail="An unexpected error occurred."  
+        )  
+
+@router.post("/push_conversations",
+             tags = ["Conversations"],
+             summary = "Pushes session conversations to database.",
+             response_description="Successs or Failure message.")
+async def push_conversations(session_id: str):
+    """ Endpoint to push the conversation history for a given user session to db. """
+    try: 
+        user_session = get_user_session(session_id)
+        # Initialize the ConversationManagerClient with the user_id and session_id.
+        conversation_manager = user_session.conversation_manager_client  
+        # Check if there is an existing cache for the conversation.
+        
+        response = conversation_manager.push_user_conversations_to_mongodb()
+        if response["status"]:
+            delete_user_session(session_id)
+            conversation_manager.clear_cache()
+            
+        # Return the conversation history in a JSON-compatible format.
+        user_session.session_logger.log_info(f'INFO: (PUSH CONV) Push Conversation Status: {response["status"]}')        
+        return {"message": response}
+    except ValueError as ve:  
+            user_session.session_logger.log_error(f"ERROR: (PUSH CONV) HTTP_400_BAD_REQUEST: {str(ve)}")  
+            raise HTTPException(  
+                status_code=status.HTTP_400_BAD_REQUEST,  
+                detail=str(ve)  
+            )  
+    except Exception as e:  
+        user_session.session_logger.log_error(f"ERROR: (PUSH CONV) HTTP_500_INTERNAL_SERVER_ERROR: An unexpected error occurred: {e}")  
+        raise HTTPException(  
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,  
+            detail="An unexpected error occurred."  
+        )  
+
+
+data retrier -
+
+# Import necessary libraries
+import json  
+from typing import List, Dict, Any, Optional
+from fastapi import FastAPI, HTTPException, APIRouter  
+from pydantic import create_model, BaseModel  
+from fastapi.encoders import jsonable_encoder  
+from clients.database_client import PostgresClient  
+from utils.session_manager import get_user_session
+import typing
+  
+# Initialize an APIRouter instance to handle database information routes.  
+router = APIRouter()  
+  
+# Load the API configuration from a JSON file.  
+with open('configs/API_config.json') as config_file:  
+    api_config = json.load(config_file)  
+  
+# Define a Pydantic model for the item information request payload.  
+class ItemInfoRequest(BaseModel):  
+    ids: List[str]         
+    request_type: str   
+    session_id: str        
+
+# Function to parse the type string and return the appropriate type object  
+def parse_type(type_str: str) -> Any:  
+    try:  
+        # If the type string is already a type, return it  
+        if isinstance(eval(type_str), type):  
+            return eval(type_str)  
+        # If the type string is a type hint, evaluate it in the context of the typing module  
+        return eval(type_str, typing.__dict__)  
+    except NameError:  
+        # If the type string is not recognized, raise an error  
+        raise ValueError(f"Type string '{type_str}' is not recognized.")  
+ 
+  
+# Dynamically create Pydantic models based on the configuration file  
+DynamicModels: Dict[str, Any] = {  
+    item_type.capitalize(): create_model(  
+        f"{item_type.capitalize()}Info",  
+        **{  
+            field: (parse_type(type_str), None)  # Set the default value to None for optional fields  
+            for field, type_str in fields.items()  
+        }  
+    )  
+    for item_type, fields in api_config['schemas'].items()  
+} 
+  
+# Define a POST endpoint for retrieving item details from the database.  
+@router.post(  
+    "/get_details",  
+    tags=["Database Information"],  
+    summary="Retrieve information for specific item type from the database",  
+    response_description="A list of items containing detailed information as per the specified item type."  
+)  
+async def get_item_info(request: ItemInfoRequest):  
+    # Get User Session  
+    user_session = get_user_session(request.session_id)  
+    logger = user_session.session_logger  
+    postgres_client = PostgresClient(logger)  
+  
+    # Validate the request type and retrieve the corresponding table configuration.  
+    table_config = api_config.get('tables', {}).get(request.request_type)  
+    if not table_config:  
+        error_detail = f"Invalid or missing table template for item type: {request.request_type}"  
+        logger.log_error(f"ERROR: {error_detail}")  
+        raise HTTPException(status_code=400, detail=error_detail)  
+  
+    # Attempt to fetch data from the database.  
+    try:  
+        # Format the IDs for the SQL query.  
+        formatted_ids = ",".join(f"'{id_}'" for id_ in request.ids)  
+        # Construct the SQL query using the template and table configuration.  
+        query = api_config['query_template'].format(  
+            schema=postgres_client.schema,  
+            table_name=table_config['table_name'],  
+            search_id=table_config['search_id'],  
+            ids=formatted_ids  
+        )
+        # Execute the query and retrieve the results.  
+        results = postgres_client.run_queries([query]) 
+        items_info = [dict(zip(results[0]["columns"], row)) for row in results[0]["data"]] if results else [] 
+
+    except Exception as e:  
+        logger.log_error(f"ERROR: Error fetching data: {e}")  
+        raise HTTPException(status_code=500, detail="Internal Server Error: Error in fetching data")  
+  
+    # Attempt to parse and return the data.  
+    try:  
+        # Get the dynamic model for the request type.  
+        model = DynamicModels.get(request.request_type.capitalize())  
+        if not model:  
+            raise ValueError(f"No model found for request type: {request.request_type}")  
+  
+        # Parse the items information using the dynamic model and encode it to JSON-compatible format.  
+        encoded_items = jsonable_encoder([model.parse_obj(item) for item in items_info])  
+        return {"message": encoded_items}  
+    except Exception as e:  
+        logger.log_error(f"ERROR: Error parsing data: {e}")  
+        raise HTTPException(status_code=500, detail="Internal Server Error: Error parsing data")  
+  
+
+data vctor -
+
+# Import necessary libraries  
+import json  
+from fastapi import FastAPI, HTTPException, Depends, APIRouter, Request, status   
+from pydantic import BaseModel  
+from services.data_vectorizer import *  
+from utils.session_logger import SessionLogger  
+  
+# Initialize an APIRouter instance for routing the API endpoints.  
+router = APIRouter()  
+  
+# Load the vectorization configuration from a JSON file.  
+with open("./configs/vectorize_config.json") as config_json:  
+    vector_config = json.load(config_json)  
+  
+# Define a Pydantic model for the vectorization request payload.  
+class VectorizeRequest(BaseModel):  
+    table_name: str  
+    user_id: str  
+    session_id: str  
+  
+# Define a POST endpoint for vectorizing data.  
+@router.post("/vectorize", tags=["Data Vectorizer"], summary="Vectorizes the Data", response_description="Success or Failure Status.")  
+async def vectorize_table(request: VectorizeRequest):  
+    """  
+    Endpoint to vectorize data from a specified table.  
+  
+    :param request: VectorizeRequest object containing the table_name, user_id, and session_id.  
+    :return: JSON response with a success or failure message.  
+    """  
+    logger = SessionLogger(request.user_id, request.session_id)  
+    try:  
+        # Retrieve the configuration for the specified table.  
+        table_config = vector_config.get("tables", {}).get(request.table_name)  
+        if not table_config:  
+            error_message = f"FAILURE: No configuration found for table: {request.table_name}"  
+            logger.log_error(error_message)  
+            raise Exception(error_message)  
+  
+        # Initialize the DataVectorizer with the retrieved configuration.  
+        data_vectorizer = DataVectorizer(logger, collection_name=table_config.get("collection_name"))  
+  
+        # Perform the vectorization process on the data.  
+        if data_vectorizer.vectorize_data(table_config["source_table"], table_config["vectorize_columns"], table_config["id_column"]):  
+            success_message = "SUCCESS: Data vectorized successfully using Langchain"  
+            logger.log_info(success_message)  
+            return {"message": success_message}  
+        else:  
+            error_message = "FAILURE: Failed to vectorize data"  
+            logger.log_error(error_message)  
+            raise Exception(error_message)   
+        
+    except Exception as e:  
+        # Log and raise a 500 Internal Server Error for unexpected issues.  
+        error_msg = f"ERROR: An unexpected error occurred: {e}"
+        logger.log_error(error_msg)  
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=error_msg)  
+
+session endpoint-
+
+# Importing necessary libraries 
+from fastapi import APIRouter 
+from utils.session_manager import create_user_session
+
+# Initialize an APIRouter instance to handle chat-related routes.  
+router = APIRouter()  
+  
+@router.post("/create-session/{user_id}", 
+             tags=["Chat Session"], 
+             summary="Generates unique chat Session ID", 
+             response_description="Unique Session ID")  
+def create_session_endpoint(user_id: str,profile_name: str):  
+    """ API endpoint to generate a unique chat session ID for a given user."""  
+    session_id = create_user_session(user_id,profile_name)  
+    return {"session_id": session_id}  
+
+evaluation endpoint-
+# Importing necessary libraries 
+from fastapi import APIRouter 
+from testing.ragas_evaluator import RagaEvaluator
+
+# Initialize an APIRouter instance to handle chat-related routes.  
+router = APIRouter()  
+  
+@router.get("/evaluate_results", 
+             tags=["Evaluator"], 
+             summary="Run evaluation on test conversation samples.")  
+def run_evaluator():  
+    """ API endpoint to run evaluation on test conversation samples."""  
+    results = RagaEvaluator().evaluate_results()
+    return {"message": results}     
+
+
+chains-
+# Import necessary libraries
+from operator import itemgetter  
+from langchain_core.output_parsers import StrOutputParser  
+from langchain.prompts.prompt import PromptTemplate
+from clients.llm_client import llm_client
+from prompts.basket_role import basket_role_prompt
+from prompts.personality import personality_prompt
+from prompts.tone_of_voice import tone_of_voice_prompt
+from prompts.gaurdrails import gaurdrails_prompt
+from prompts.basket import basket_prompt
+import ast
+   
+class BasketHandler:  
+    def __init__(self, user_session):    
+        """ Initializes the BasketHandler with user and session identifiers. """  
+        # Getting Required objects from User Session  
+        self.logger = user_session.session_logger    
+        self.llm = llm_client.llm4o
+        # self.prompts = user_session.prompts_initializer.get_basket_prompts()
+        # self.__dict__.update(self.prompts)
+        self.basket_prompt_template=basket_prompt
+        self.role=basket_role_prompt
+        self.personality= personality_prompt
+        self.tone_of_voice= tone_of_voice_prompt
+        self.guardrails =gaurdrails_prompt
+        self.basket_value=user_session.basket_status['basket_value']
+        self.user_session=user_session
+        # self.basket_discount=user_session.basket_status['basket_discount']
+        # self.basket_reward_points=user_session.basket_statsus['basket_reward_points']
+        
+
+    def apply_discounts_and_rewards(self,discount_percentage=0, fixed_discount=0, reward_points=0, conversion_rate=0.1):
+        """Applies discounts and rewards to the current basket value."""
+        final_value = float(self.basket_value)-fixed_discount-(float(self.basket_value)*discount_percentage/100)-(reward_points*conversion_rate)
+        return final_value
+
+    def analyze_and_extract_discounts_rewards(self,user_query):
+        """Analyzes the user query for discounts and rewards using LLM."""
+        prompt = '''Your task is to extract discount percentage, fixed discount amount, and reward points from given USER INPUT ONLY, use information in BASKET STATUS for eligiblity verification ONLY
+                -------------------------  
+                Give your response in this format:
+                {{'discount_percentage': X, 'fixed_discount': Y, 'reward_points': Z}}
+                -------------------------
+                
+                Examples-
+                I. User is asking for discount for which they are eligible referring to information available in BASKET STATUS only
+                USER: "Apply '10%' off discount voucher."
+                ASSISTANT: {{'discount_percentage': 10, 'fixed_discount': 0, 'reward_points': 0}}
+
+                II. User is asking for discount for which they are eligible referring to information available in BASKET STATUS only
+                USER: "I want to apply '10%' off discount voucher and 100 reward points."
+                ASSISTANT:{{'discount_percentage': 10, 'fixed_discount': 0, 'reward_points': 100}}
+
+                III. User is asking for discount for which they are eligible referring to information available in BASKET STATUS only
+                USER: "I want to apply  £5 Off, '15%' discount voucher and 50 reward points. 
+                ASSISTANT: {{'discount_percentage': 15, 'fixed_discount': 5, 'reward_points': 100}}  
+
+                IV. User is asking for discount for which they are not eligible referring to information available in BASKET STATUS only
+                USER: "I want to apply '50%' off discount."
+                ASSISTANT: {{'discount_percentage': 0, 'fixed_discount': 0, 'reward_points': 0}}
+                -------------------------
+                USER INPUT
+                {user_input}   
+                -------------------------
+                BASKET STATUS
+                {basket_status}              
+                '''
+        prompt=PromptTemplate(template=prompt, input_variables=['user_input','basket_status'])
+        chain = prompt| self.llm | StrOutputParser()
+        response=chain.invoke({'user_input':user_query,'basket_status':self.user_session.basket_status})
+
+        # Assuming the LLM returns a dictionary-like response
+        try:
+            extracted_data = ast.literal_eval(response)  # Convert string to dictionary if necessary
+            discount_percentage = float(extracted_data.get('discount_percentage', 0))
+            fixed_discount = float(extracted_data.get('fixed_discount', 0))
+            reward_points = float(extracted_data.get('reward_points', 0))
+            return discount_percentage, fixed_discount, reward_points
+        except Exception as e:
+            self.logger.log_error(f"ERROR: Failed to extract discounts and rewards: {e}")
+            return 0, 0, 0
+        
+    def responding_query_for_discounts_rewards(self,user_query):
+        """Responding the user query for discounts and rewards using LLM."""
+        prompt = '''Your task is to respond user queries related to discounts and rewards.
+                If user asks about eligible discounts,rewards and offers then, check for information in BASKET STATUS and respond to user regarding eligilble discounts, rewards and offers by using information available in BASKET STATUS only.
+                If user is not eligible for any discount, then apologize and say that unfortunately there are no reward points or discounts available on the user's account to use to help them save money on their order. Ask the user if they would like help with anything else like finding more budget-friendly products or deals.
+                If user is not eligible for discount mentioned in USER INPUT after checking in information in BASKET STATUS, then apologies and say that unfortunately user is not eligible for that discount and inform user about available discounts and rewards from BASKET STATUS ONLY.
+                If user in thanking after applying discount and rewards on thier basket or thanking in general, then respond gracefully to user and then, end the chat.
+                Examples-
+                I. USER: "Am I eligible for any discounts"
+                ASSISTANT: "Yes.. You are eligible for '£5 Off', '10% Off', '£2.50 Off' vouchers."
+
+                II. USER: "How many reward points I have with me to save money."
+                ASSISTANT:"You have 100 reward points which you can redeem to save money on your order."
+
+                III. USER:"I want to apply '50%' off discount on my order."
+                ASSISTANT:" Sorry... You are not eligible for this discount. You can choose voucher from available offers for you."
+
+                IV. USER: "Thanks for applying discounts and rewards on my order."
+                ASSISTANT:"I hope I was able to support you well. If you need anything else in the future or have more culinary related questions, feel free to reach out. Have a great day!"
+
+                  
+                -------------------------
+                USER INPUT
+                {user_input}   
+                -------------------------
+                BASKET STATUS
+                {basket_status}              
+                '''
+        prompt=PromptTemplate(template=prompt, input_variables=['user_input','basket_status'])
+        chain = prompt| self.llm | StrOutputParser()
+        response=chain.invoke({'user_input':user_query,'basket_status':self.user_session.basket_status})
+        return response
+        
+            
+
+
+    
+    def basket_chain(self):  
+        """ Constructs and returns the processing chain for basket handling. """  
+        try:  
+            # Check if the language model client instance is None and raise an exception if it is  
+            if self.llm is None:  
+                error_message = "Error in Fetching LLM instance."  
+                raise Exception(error_message)  
+                
+            # Create a prompt template with the basket prompt template and required variables  
+            prompt = PromptTemplate(
+                template=self.basket_prompt_template,
+                input_variables=["chat_history", "question","basket_status"],
+                partial_variables={
+                                   "role": self.role,
+                                   "personality": self.personality,
+                                   "tone_of_voice": self.tone_of_voice,
+                                   "guardrails": self.guardrails
+                                   }
+            )
+  
+            # Construct the processing chain using the prompt template and language model client  
+            chain = {"question": itemgetter("question"), "chat_history": itemgetter("chat_history"),"basket_status":itemgetter("basket_status")} | prompt | self.llm.with_config(run_name="invoke_llm") | StrOutputParser()  
+
+            # Return the constructed processing chain  
+            return chain  
+        except Exception as e:  
+            # Log an error if there is an issue constructing the processing chain  
+            self.logger.log_error(  
+                f"ERROR: (Basket Handler) An error occurred while constructing the processing chain for basket handling: {e}")  
+            return None
+
+default-
+
+# Import necessary libraries
+from operator import itemgetter  
+from langchain_core.output_parsers import StrOutputParser  
+from langchain.prompts.prompt import PromptTemplate
+from clients.llm_client import llm_client 
+from prompts.default import default_prompt
+from prompts.global_role import global_role_prompt
+from prompts.personality import personality_prompt
+from prompts.tone_of_voice import tone_of_voice_prompt
+from prompts.gaurdrails import gaurdrails_prompt
+  
+class DefaultHandler:  
+    def __init__(self, user_session):  
+        """ Initializes the DefaultHandler with user and session identifiers. """  
+        # Getting Required objects from User Session
+        self.logger = user_session.session_logger  
+        self.llm = llm_client.llm4o
+        # self.prompts = user_session.prompts_initializer.get_default_prompts()
+        # self.__dict__.update(self.prompts)
+        self.role=global_role_prompt
+        self.personality= personality_prompt
+        self.tone_of_voice= tone_of_voice_prompt
+        self.guardrails =gaurdrails_prompt
+        self.default_prompt_template=default_prompt
+
+    def default_chain(self):  
+        """  Constructs and returns the processing chain for default handling. """  
+        try:  
+            # Check if the language model client instance is None and raise an exception if it is  
+            if self.llm is None:  
+                error_message = "Error in Fetching LLM instance."  
+                raise Exception(error_message)  
+  
+            # Create a prompt template with the default handling prompt template and required variables  
+            prompt = PromptTemplate(  
+                template=self.default_prompt_template,  
+                input_variables=["chat_history", "question"],  
+                partial_variables={
+                                   "role": self.role,
+                                   "personality": self.personality,
+                                   "tone_of_voice": self.tone_of_voice,
+                                   "guardrails": self.guardrails
+                                   }
+            )  
+  
+            # Construct the processing chain using the prompt template and language model client  
+            chain = {"question": itemgetter("question"), "chat_history": itemgetter("chat_history")} | prompt | self.llm.with_config(run_name="invoke_llm") | StrOutputParser()
+  
+            # Return the constructed processing chain  
+            return chain  
+        except Exception as e:  
+            # Log an error if there is an issue constructing the processing chain  
+            self.logger.log_error(  
+                f"ERROR: (Default Handler) An error occurred while constructing the processing chain for default handling: {e}")  
+            return None  
+
+intelli-
+
+# Import necessary libraries 
+from operator import itemgetter
+from langchain_core.output_parsers import StrOutputParser  
+from langchain.prompts.prompt import PromptTemplate 
+from langchain_core.runnables import RunnableLambda
+from prompts.rephraser import rephraser_prompt
+from clients.llm_client import llm_client
+  
+class IntelliPhrase: 
+    def __init__(self, user_session):  
+        """ Initializes the IntelliPhrase with user and session identifiers. """  
+        # Getting Required objects from User Session
+        self.logger = user_session.session_logger  
+        self.llm = llm_client.llm4o
+        # self.prompts = user_session.prompts_initializer.get_rephraser_prompt()
+        # self.__dict__.update(self.prompts)
+        self.intelliphrase_prompt_template= rephraser_prompt
+    
+        # Initialize a JSON output parser with the RephraserResponse model  
+        self.parser = StrOutputParser()
+        
+    def output_parser(self, response):
+        """ Parse the Output before sending as final response """
+        parsed_response = self.parser.parse(response.content)
+        try:
+            start_tag ="<rephrased_input>"
+            end_tag ="</rephrased_input>"
+            rephrased_input = parsed_response.split(start_tag)[1].split(end_tag)[0]
+            return {'refined_question': rephrased_input}
+        except:
+            self.logger.log_error(f"ERROR: Intelli Phrase: Response Parser Error. Manually Parsing.")
+            return {'refined_question': response.content}
+
+    def rephraser(self):  
+        """ Constructs and returns the processing chain for rephrasing questions. """  
+        try:  
+            # Check if the language model client instance is None and raise an exception if it is  
+            if self.llm is None:  
+                error_message = "Error in Fetching LLM instance."  
+                raise Exception(error_message)  
+  
+            # Create a prompt template with the rephrase prompt template and required variables  
+            prompt = PromptTemplate(  
+                template=self.intelliphrase_prompt_template,  
+                input_variables=["chat_history", "question"],  
+                )  
+
+            # Construct the processing chain using the prompt template and language model client  
+            chain = {"question": itemgetter("question"), "chat_history": itemgetter("chat_history")} | prompt | self.llm | RunnableLambda(self.output_parser)  
+  
+            # Return the constructed processing chain  
+            return chain  
+        except Exception as e:  
+            # Log an error if there is an issue constructing the processing chain  
+            self.logger.log_error(  
+                f"ERROR: (IntelliPhrase) An error occurred while constructing the processing chain for question refinement: {e}")  
+            return None  
+
+intent-orchastrator-
+
+# Import necessary libraries  
+import json
+from operator import itemgetter
+from langchain.prompts.prompt import PromptTemplate 
+from langchain_core.runnables import RunnableLambda  
+from utils.helpers import load_json_config
+from clients.llm_client import llm_client
+from langchain_core.output_parsers import JsonOutputParser
+from prompts.intent import intent_prompt
+
+class IntentOrchestrator: 
+    def __init__(self, user_session):  
+        """  Initializes the IntentOrchestrator with user and session IDs.  """  
+           
+        # Getting Required objects from User Session
+        self.logger = user_session.session_logger  
+        self.llm = llm_client.llm35
+        # self.prompts = user_session.prompts_initializer.get_intent_prompt()
+        # self.__dict__.update(self.prompts)
+        self.intent_prompt_template= intent_prompt
+        #parser
+        self.parser = JsonOutputParser()
+        
+        # Load the route configuration JSON file.
+        self.destinations_config = load_json_config(self.logger, "./configs/route_config.json")
+            
+    def output_parser(self, response):
+        """ Parse the Output before sending as final response """
+        try:
+            
+            parsed_response= self.parser.parse(response.content)
+            intent = parsed_response['destination']
+            if intent in [route['name'] for route in self.destinations_config]:  
+                return True, {"destination": intent}
+        except:
+            self.logger.log_error(f"INFO: Intent JSON Parser Error. Retrying.")
+            return False, ""
+  
+    def intent_chain(self):  
+        """  Constructs and returns the intent processing chain and destinations info.  """  
+        try:  
+            # Check if the language model client is available.  
+            if self.llm is None:  
+                error_message = "Error in Fetching LLM instance."  
+                raise Exception(error_message)   
+  
+            # Create a prompt template with the necessary variables and format instructions.
+            prompt = PromptTemplate(
+                template=self.intent_prompt_template,
+                input_variables=["question"],
+                partial_variables={"destinations": self.load_destinations_info()}        
+            )
+            
+            # Construct the processing chain using functional composition.
+            chain = {"question": itemgetter("question")} | prompt | self.llm | RunnableLambda(self.output_parser)
+
+            return chain  
+        except Exception as e:  
+            # Log any errors that occur during the construction of the processing chain.  
+            self.logger.log_error(  
+                f"ERROR: (Intent Orchestrator) An error occurred while constructing the processing chain: {e}")  
+            return None  
+  
+    def load_destinations_info(self):  
+        """  Loads and formats the destinations information from a JSON configuration file.  """  
+        try:   
+            # Format the destinations information into a list of strings.  
+            destinations = [  
+                f"{destination['name']}: {destination['description']}" for destination in self.destinations_config]  
+  
+            # Join the list into a single string separated by newlines.  
+            return "\n".join(destinations)  
+        except Exception as e:  
+            # Log any errors that occur during the loading of destinations information.  
+            self.logger.log_error(  
+                f"ERROR: (Intent Orchestrator) An error occurred while loading destinations info: {e}")  
+            return ""  
+
+product finder-
+
+# Importing necessary libraries
+from operator import itemgetter  
+from langchain_core.output_parsers import StrOutputParser  
+from langchain.prompts.prompt import PromptTemplate
+from clients.llm_client import llm_client   
+from prompts.product_role import product_role_prompt
+from prompts.personality import personality_prompt
+from prompts.tone_of_voice import tone_of_voice_prompt
+from prompts.gaurdrails import gaurdrails_prompt
+from prompts.product_finder import product_finder_prompt
+
+class ProductFinder:
+    def __init__(self, user_session):
+        """ Initializes the ProductFinder with user and session IDs, and loads configurations. """
+        
+        # Getting Required objects from User Session
+        self.logger = user_session.session_logger  
+        self.llm = llm_client.llm4o
+        self.retriever = user_session.product_vector_db
+        # self.prompts = user_session.prompts_initializer.get_product_prompts()
+        # self.__dict__.update(self.prompts)
+        self.role=product_role_prompt
+        self.personality= personality_prompt
+        self.tone_of_voice= tone_of_voice_prompt
+        self.guardrails =gaurdrails_prompt
+        self.product_prompt_template= product_finder_prompt
+        
+    def product_chain(self):
+        """  Constructs and returns the product processing chain.  """
+        try:
+
+            # Create a prompt template with the necessary variables and format instructions.
+            prompt = PromptTemplate(
+                template=self.product_prompt_template,
+                input_variables=["question", "chat_history"],
+                partial_variables={
+                                   "role": self.role,
+                                   "personality": self.personality,
+                                   "tone_of_voice": self.tone_of_voice,
+                                   "guardrails": self.guardrails
+                                   }
+            )
+            
+            # Construct the context for the processing chain using the retriever.
+            context = {"context": itemgetter("question") | self.retriever.with_config(run_name="context_docs")}
+            
+            # Construct the processing chain using functional composition.
+            chain = context | {"question": itemgetter("question"), "chat_history": itemgetter("chat_history")} | prompt | self.llm.with_config(run_name="invoke_llm") | StrOutputParser()
+            
+            # Return the processing chain.
+            return chain
+        except Exception as e:
+            # Log any errors that occur during the construction of the processing chain.
+            self.logger.log_error(
+                f"ERROR: (Product Finder) An error occurred while constructing the processing chain: {e}")
+            return None  
+        
+
+recipe-
+
+# Importing necessary libraries
+from operator import itemgetter  
+from langchain_core.output_parsers import StrOutputParser  
+from langchain.prompts.prompt import PromptTemplate 
+from clients.llm_client import llm_client
+from prompts.product_role import product_role_prompt
+from prompts.personality import personality_prompt
+from prompts.tone_of_voice import tone_of_voice_prompt
+from prompts.gaurdrails import gaurdrails_prompt
+from prompts.recipe_finder import recipe_finder_prompt
+class RecipeMaestro:  
+      
+    def __init__(self, user_session):  
+        """ Initializes the RecipeMaestro with user and session IDs, and loads configurations. """
+        # Getting Required objects from User Session
+        self.logger = user_session.session_logger  
+        self.llm = llm_client.llm4o
+        self.retriever = user_session.recipe_vector_db
+        # self.prompts = user_session.prompts_initializer.get_recipe_prompts()
+        # self.__dict__.update(self.prompts)
+        self.role=product_role_prompt
+        self.personality= personality_prompt
+        self.tone_of_voice= tone_of_voice_prompt
+        self.guardrails =gaurdrails_prompt
+        self.recipe_prompt_template= recipe_finder_prompt
+
+    def recipe_chain(self):  
+        """ Constructs and returns the recipe processing chain. """  
+        try:   
+            
+            # Create a prompt template with the necessary variables and format instructions.  
+            prompt = PromptTemplate(  
+                template=self.recipe_prompt_template,  
+                input_variables=["question", "chat_history"],  
+                partial_variables={
+                                   "role": self.role,
+                                   "personality": self.personality,
+                                   "tone_of_voice": self.tone_of_voice,
+                                   "guardrails": self.guardrails
+                                   }
+            )
+            
+            # Construct the context for the processing chain using the retriever.  
+            context = {"context": itemgetter("question") | self.retriever.with_config(run_name="context_docs")}  
+            
+            # Construct the processing chain using functional composition.  
+            chain = context | {"question": itemgetter("question"), "chat_history": itemgetter("chat_history")} | prompt | self.llm.with_config(run_name="invoke_llm") | StrOutputParser()  
+            
+            # Return the processing chain.  
+            return chain  
+        except Exception as e:  
+            # Log any errors that occur during the construction of the processing chain.  
+            self.logger.log_error(
+                f"ERROR: (Recipe Maestro) An error occurred while constructing the processing chain: {e}")  
+            return None  
+
+
+conversation mastr--
+# Importing necessary libraries 
+import redis  
+import json  
+import pymongo  
+from datetime import datetime, timezone  
+from pymongo.errors import DuplicateKeyError
+from fastapi import HTTPException 
+from utils.config_reader import *
+from utils.app_context_manager import app_context
+  
+class MongoDBClient:  
+    """Client for interacting with MongoDB to manage conversation data."""  
+      
+    def __init__(self):  
+        """Initialize the MongoDB client"""
+        pass  
+  
+    def insert_conversation_to_db(self, collection, messages: list, user_id, session_id, logger): 
+        """Insert a new conversation record into the MongoDB collection."""  
+        try:  
+            conversation = {  
+                "conversation_id": session_id,  
+                "user_id": user_id,  
+                "messages": messages,  
+                "created_at": datetime.now(timezone.utc),  
+                "updated_at": datetime.now(timezone.utc)  
+            }  
+            collection.insert_one(conversation)  # Insert the conversation document into the collection  
+            msg = f"Inserted new conversation with ID: {user_id}:{session_id}"
+            logger.log_info(msg)  
+            # Close the MongoDB connection  
+            # self.close_connection()  
+            return True, msg
+        except DuplicateKeyError as e:  
+            # Log an error if there is a duplicate key error during insertion  
+            logger.log_error(f"ERROR: (Mongo) Duplicate key error: {e}")  
+            # Close the MongoDB connection  
+            # self.close_connection()
+            return False, "Duplicate Key Error"
+        except Exception as e:  
+            # Log any other exceptions that occur during insertion  
+            logger.log_error(f"ERROR: (Mongo) Error inserting conversation: {e}") 
+            # Close the MongoDB connection  
+            # self.close_connection() 
+            return False, "Error Inserting Conversations" 
+ 
+    def close_connection(self):  
+        """Close the connection to MongoDB."""  
+        if self.mongo_client:  
+            self.mongo_client.close()  # Close the MongoDB connection  
+            self.logger.log_info("INFO: (Mongo) MongoDB connection closed successfully.") 
+            
+    def init_app(self):
+        # Fetch secrets and assign them to variables
+        self.secrets = app_context.secrets_manager.initialize_mongodb_secrets() 
+        self.__dict__.update(self.secrets)
+        
+        try:
+            # Establish a connection to MongoDB
+            self.mongo_db_connection = pymongo.MongoClient(self.mongo_conn)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+
+mongo_client = MongoDBClient()
+
+# Conversation Manager: REDIS CLIENT  
+class ConversationManagerClient:  
+    """Client for managing conversation state and messages using Redis."""  
+         
+    def __init__(self, user_id, session_id, logger):  
+        """Initialize the Redis client with user and session identifiers."""  
+        self.user_id = user_id  
+        self.session_id = session_id  
+        self.logger = logger  # Get a logger for the current session
+        # Fetch Redis secrets
+        self.secrets = app_context.secrets_manager.initialize_redis_secrets()
+        self.__dict__.update(self.secrets)
+
+        try:  
+            # Connect to the Redis server  
+            self.redis_client = redis.StrictRedis(  
+                host=self.redis_host,  
+                port=self.redis_port,  
+                password=self.redis_key,  
+                ssl=True  
+            )  
+        except redis.RedisError as e:  
+            # Log an error if the Redis client fails to initialize  
+            self.logger.log_error(f"ERROR: (Redis) Failed to initialize client: {e}")  
+  
+    def generate_cache_key(self, key_prefix):  
+        """Generate a unique cache key for Redis based on a key prefix, user ID, and session ID."""  
+        return f"{key_prefix}:{self.user_id}:{self.session_id}"  
+  
+    def check_existing_cache(self):  
+        """Check if there is an existing active conversation in the cache."""  
+        active_conversation_key = self.generate_cache_key("active_conversation")  
+        cache_status = self.redis_client.exists(active_conversation_key)  
+        return cache_status
+  
+    def start_new_conversation(self):  
+        """Start a new conversation by setting the active conversation key in Redis."""  
+        try:   
+            active_conversation_key = self.generate_cache_key("active_conversation")  
+            self.redis_client.set(active_conversation_key, self.session_id)  # Set the active conversation key with the session ID  
+        except Exception as e:  
+            self.logger.log_error(f"ERROR: (Redis) Error starting new conversation for user {self.user_id} and session {self.session_id}: {e}")  
+            raise  
+  
+    def add_message_to_conversation(self, role, message):  
+        """Add a message to the active conversation in Redis."""  
+        try:  
+            conversation_id = self.redis_client.get(self.generate_cache_key("active_conversation"))  
+            if conversation_id:  
+                conversation_id = conversation_id.decode('utf-8')  
+                current_time = datetime.now(timezone.utc)  
+                full_message = {  
+                    "role": role,  
+                    "message": message,  
+                    "timestamp": current_time.isoformat()  
+                }  
+                messages_key = self.generate_cache_key("conversation_messages")  
+                self.redis_client.rpush(messages_key, json.dumps(full_message))  # Append the message to the conversation messages list  
+            else:  
+                raise Exception(f"No active conversation found for user {self.user_id} and session {self.session_id}.")  
+        except Exception as e:  
+            self.logger.log_error(f"ERROR: (Redis) Error adding message to conversation for user {self.user_id} and session {self.session_id}: {e}")  
+            raise  
+  
+    def get_conversation_messages(self):  
+        """Retrieve all messages from the active conversation in Redis."""  
+        try:  
+            messages_key = self.generate_cache_key("conversation_messages")  
+            messages = self.redis_client.lrange(messages_key, 0, -1)  # Get all messages from the list  
+            return [json.loads(msg.decode('utf-8')) for msg in messages]  # Decode and deserialize each message  
+        except Exception as e:  
+            self.logger.log_error(f"ERROR: (Redis) Error getting conversation messages for user {self.user_id} and session {self.session_id}: {e}")  
+            return []  
+
+    def clear_cache(self):  
+        """Clear all conversation-related data from Redis cache."""  
+        try:  
+            # Generate the keys for active conversation and conversation messages  
+            active_conversation_key = self.generate_cache_key("active_conversation")  
+            messages_key = self.generate_cache_key("conversation_messages")  
+            
+            if self.redis_client.exists(active_conversation_key):
+                # Delete the keys from Redis  
+                self.redis_client.delete(active_conversation_key)  
+                self.redis_client.delete(messages_key)  
+              
+            # Log the successful cache clearance  
+            self.logger.log_info(f"INFO: Cache cleared for user {self.user_id} and session {self.session_id}")   
+        except Exception as e:  
+            self.logger.log_error(f"ERROR: Error clearing cache for user {self.user_id} and session {self.session_id}: {e}")  
+            raise    
+
+    def push_user_conversations_to_mongodb(self):  
+        """Retrieve all active conversations for a user from Redis and push them to MongoDB."""  
+        try:  
+            if not self.check_existing_cache():  
+                return {  
+                    "status": True,  
+                    "response": f"No Cached messages found for {self.user_id} and {self.session_id}"  
+                }  
+            
+            # Retrieve all messages from the active conversation  
+            messages = self.get_conversation_messages()  
+
+            # Get the Mongo Collection
+            db = mongo_client.mongo_db_connection[mongo_db]  # Access the specified database  
+            conversations_col = db[conversation_collection]
+
+            # Insert conversation into MongoDB  
+            resp_status, message = mongo_client.insert_conversation_to_db(conversations_col, messages, self.user_id, self.session_id, self.logger)
+            
+            # Handle MongoDB insertion response  
+            if resp_status:
+                return {  
+                    "status": True,  
+                    "response": message  
+                }  
+
+            # Log error if insertion failed  
+            self.logger.log_error(f"ERROR: Unable to push Conversation to Mongo: {message}")  
+            return {  
+                "status": False,  
+                "response": message  
+            }  
+    
+        except Exception as e:  
+            # Log the exception and return error response  
+            error_message = f"Error pushing user conversations to MongoDB for user {self.user_id}: {e}"  
+            self.logger.log_error(error_message)  
+            return {  
+                "status": False,  
+                "response": "Unable to push Conversation to Mongo"  
+            }  
+
+db client--
+# Importing necessary libraries 
+import psycopg2   
+from psycopg2.extras import execute_values    
+from pgvector.psycopg2 import register_vector  
+import time 
+from utils.helpers import get_response_time   
+from utils.config_reader import *   
+from utils.app_context_manager import app_context 
+
+class PostgresClient:  
+    """ A client for handling PostgreSQL database operations. """  
+  
+    def __init__(self, logger):  
+        """ Initializes the PostgresClient with a logger and database configuration. """  
+        self.logger = logger  # Logger object for logging messages  
+  
+        # Fetch PostGres secrets
+        self.secrets = app_context.secrets_manager.initialize_postgres_secrets()
+        self.__dict__.update(self.secrets)
+  
+        # PostgreSQL configuration details  
+        self.postgres_config = {  
+            "host": self.pghostname,  
+            "dbname": self.pgdatabase,  
+            "user": self.pgusername,  
+            "password": self.pgpassword,  
+            "port": self.pgport 
+        }  
+  
+        self.schema = pgschema  # PostgreSQL schema name  
+        self.connection = self._connect_to_database()  
+  
+    def _connect_to_database(self):  
+        """ Attempts to establish a database connection and returns the connection object. """  
+        try:  
+            return psycopg2.connect(**self.postgres_config)  
+        except psycopg2.OperationalError as e:  
+            self.logger.log_error(f"ERROR: (DB) Error connecting to the PostgreSQL server: {e}")  
+            return None  
+    
+    def close(self):  
+        """ Closes the database connection. """  
+        try:  
+            if self.connection is not None:  
+                self.connection.close()  # Close the database connection  
+                self.connection = None  
+        except Exception as e:  
+            self.logger.log_error(f"ERROR: (DB) Failed to close Postgres connection: {e}")  
+   
+    def run_queries(self, queries):  
+        """ Executes a list of queries against the PostgreSQL database. """  
+        results = []  # Initialize an empty list for query results  
+        if self.connection is None:  
+            self.connect()  # Ensure the database connection is established  
+        if self.connection is None:  
+            self.logger.log_error("ERROR: (DB) Not connected to the PostgreSQL server.")  
+            return results  
+  
+        with self.connection.cursor() as cursor:  
+            for query in queries:  
+                try:  
+                    cursor.execute(query)  # Execute the SQL query  
+                    result = cursor.fetchall()  # Fetch all the results  
+                    column_names = [desc[0] for desc in cursor.description]  # Get column names from the cursor description  
+                    results.append({"data": result, "columns": column_names})  # Append the results with column names to the list  
+                except Exception as e:  
+                    self.logger.log_error(f"ERROR: (DB) Error executing query: {query}\nError: {e}")  
+        self.close()  # Close the database connection  
+        return results  
+     
+    def write_data_to_table(self, table_name, data):  
+        """ Writes data to a specified table in the PostgreSQL database. """  
+        if self.connection is None:  
+            self.connect()  # Ensure the database connection is established  
+        if self.connection is None:  
+            self.logger.log_error("ERROR: (DB) Not connected to the PostgreSQL server.")  
+            return False  
+  
+        if data is None or table_name is None:  
+            self.logger.log_error("ERROR: (DB) No data or table name provided.")  
+            return False  
+  
+        try:  
+            # Ensure the 'vector' extension is available in the database  
+            self.connection.cursor().execute("CREATE EXTENSION IF NOT EXISTS vector")  
+            self.connection.commit()  
+            register_vector(self.connection)  # Register vector support for the connection  
+  
+            start_time = time.time()  # Record the start time  
+  
+            with self.connection.cursor() as cursor:  
+                data_records = data.to_dict('records')  # Convert DataFrame to a list of dictionaries  
+                data_tuples = [tuple(d.values()) for d in data_records]  # Convert list of dictionaries to list of tuples  
+  
+                # Construct the SQL INSERT query  
+                query = f"INSERT INTO {self.schema}.{table_name} ({','.join(data.columns)}) VALUES %s"  
+                execute_values(cursor, query, data_tuples)  # Execute the batch insert operation  
+                self.connection.commit()  # Commit the transaction  
+  
+            end_time = time.time()  # Record the end time  
+            write_time = get_response_time(start_time, end_time)  # Calculate the response time  
+            self.logger.log_info(f"INFO: (DB) Time to Write: {table_name}: {write_time}")  # Log the write time  
+            return True  
+  
+        except Exception as e:  
+            self.logger.log_error(f"ERROR: (DB) Failed to write data to table {table_name}: {e}")  
+            if self.connection is not None:  
+                self.connection.rollback()  # Rollback the transaction in case of error  
+            return False  
+        finally:  
+            self.close()  # Close the database connection  
+
+
+lllm client-
+# Importing necessary libraries    
+import openai 
+from langchain_openai.chat_models import AzureChatOpenAI   
+from utils.config_reader import *   
+from utils.helpers import *
+from utils.app_context_manager import app_context
+  
+class LLMClient:  
+    def __init__(self):  
+        """Initializes the LLMClient"""         
+        # Set model parameters  
+        self.temperature = temperature
+        self.openai_api_type = openai_api_type
+
+        
+    def _initialize_openai_config(self):  
+        openai.api_key = self.openai_api_key
+        openai.azure_endpoint = self.azure_endpoint
+        openai.api_type = self.openai_api_type  
+        openai.api_version = self.openai_api_version   
+     
+    def get_langchain_model(self, model_type = "gpt4o"):  
+        """ Creates and returns an instance of the Langchain ChatModel for the specified model deployment. """  
+        try:  
+            # Determine which model deployment to use based on the provided model name  
+            if model_type == "gpt35":                      
+                llm = AzureChatOpenAI(azure_endpoint=self.azure_endpoint,   
+                                    openai_api_version=self.openai_api_version,   
+                                    deployment_name=self.model_deployment_name35,   
+                                    openai_api_key=self.openai_api_key,   
+                                    openai_api_type=self.openai_api_type,   
+                                    temperature=self.temperature)
+            else:      
+                llm = AzureChatOpenAI(azure_endpoint=self.azure_endpoint,   
+                                    openai_api_version=self.openai_api_version,   
+                                    deployment_name=self.model_deployment_name4o,   
+                                    openai_api_key=self.openai_api_key,   
+                                    openai_api_type=self.openai_api_type,   
+                                    temperature=self.temperature)  
+            # Return the created Langchain ChatModel instance  
+            return llm  
+        except Exception as e:      
+            return None      
+
+    def init_app(self):
+        """ Initializes the LLMClient with API keys, endpoints, model details"""
+        # Fetch secrets and assign them to instance variables  
+        self.secrets = app_context.secrets_manager.initialize_openAI_secrets()
+        self.__dict__.update(self.secrets)
+        
+        # Initialize OpenAI configurations  
+        self._initialize_openai_config()
+        
+        self.llm35 = self.get_langchain_model(model_type = "gpt35")
+        self.llm4o = self.get_langchain_model(model_type = "gpt4o")
+    
+    @staticmethod      
+    def openai_handle_error(error):  
+        """ Handles different types of errors that can occur during API calls. """  
+        # Dictionary mapping exception types to error messages  
+        error_mapping = {  
+            openai.RateLimitError: rate_limit_error_message,  
+            openai.APITimeoutError: api_timeout_error_message,  
+            openai.InternalServerError: internal_server_error_message,  
+            openai.AuthenticationError: authentication_error_message,  
+            openai.APIConnectionError: api_connection_error_message,  
+        }  
+        
+        # Check if the error type is in the dictionary  
+        for exception_type, message in error_mapping.items():  
+            if isinstance(error, exception_type):  
+                return True, message  
+        
+        # Convert the error to a string and check for the content filter condition  
+        error_message = str(error)  
+        if "content filter being triggered" in error_message.lower():  
+            return True, content_filter_message  
+        else:  
+            return False, ""  
+        
+
+llm_client = LLMClient()
+
+storate client--
+
+# Importing necessary libraries  
+from azure.storage.blob import BlobServiceClient 
+from utils.app_context_manager import app_context 
+  
+class CloudStorageClient:  
+    def __init__(self):  
+        """ Initializes the CloudStorageClient with account details and creates a BlobServiceClient. """ 
+        
+        # Fetch Container secrets
+        self.secrets = app_context.secrets_manager.initialize_container_secrets()
+        self.__dict__.update(self.secrets)
+        
+        # Create an instance of the BlobServiceClient  
+        self.blob_service_client = self.create_blob_service_client()  
+   
+  
+    def create_blob_service_client(self):  
+        """ Creates and returns a BlobServiceClient instance using the account credentials. """  
+        try:  
+            # Construct the account URL for the BlobServiceClient  
+            account_url = f"https://{self.account_name}.blob.core.windows.net"  
+            # Create and return the BlobServiceClient with the account URL and credentials  
+            return BlobServiceClient(account_url=account_url, credential=self.account_key)  
+        except Exception as e:  
+            # Print and raise an exception if there is an issue creating the BlobServiceClient  
+            print(f"An error occurred while creating the BlobServiceClient: {e}")  
+            raise  
+          
+    def get_blob_client(self, blob_name):  
+        """ Retrieves and returns a blob client for the specified blob name. """  
+        try:  
+            # Get and return the blob client for the specified blob within the configured container  
+            return self.blob_service_client.get_blob_client(container=self.container_name, blob=blob_name)  
+        except Exception as e:  
+            # Print and raise an exception if there is an issue retrieving the blob client  
+            print(f"An error occurred while getting the blob client for blob '{blob_name}': {e}")  
+            raise  
+
+context manager-
+
+# Importing necessary libraries
+from utils.secrets_manager import SecretsManager 
+from dotenv import load_dotenv
+  
+# Load environment variables from a .env file    
+load_dotenv()  
+  
+# Define a class to hold the application context  
+class AppContext:  
+    def __init__(self):  
+        # Retrieve the KEY_VAULT_URI environment variable, which should contain the URI of the key vault  
+        # key_vault_uri = os.getenv("KEY_VAULT_URI")        
+        key_vault_uri = "https://airetailamadillokeyvault.vault.azure.net/"  
+        if not key_vault_uri:
+            raise ValueError("KEY_VAULT_URI environment variable is not set")
+        
+        # Retrieve the SECRETS_CONFIG  
+        config_path = "./configs/secrets_config.json"
+          
+        # Initialize the SecretsManager with the URI and configuration path  
+        self.secrets_manager = SecretsManager(key_vault_uri, config_path)
+  
+    def init_app(self):  
+        # Load secrets from the secrets manager  
+        self.secrets_manager.load_secrets()
+        
+# Create an instance of AppContext, which will in turn initialize and load secrets  
+app_context = AppContext() 
+
+config reader--
+
+# This script provides functionality to load configuration settings from one or more INI files and retrieve specific  
+# configuration values with optional type casting. It uses the configparser library to parse the INI files and  
+# os.path to check for file existence.  
+  
+# Importing necessary libraries  
+import os  
+import configparser  
+  
+# Function to load configurations from one or more INI files  
+def load_configurations(*file_paths):  
+    """Load and merge configurations from the given INI file paths."""  
+    config = configparser.ConfigParser()  # Create a ConfigParser object  
+    for file_path in file_paths:  
+        if os.path.exists(file_path):  # Check if the file exists  
+            config.read(file_path)  # Read the configuration from the file  
+        else:  
+            # Raise an exception if the file does not exist  
+            raise FileNotFoundError(f"Configuration file not found: {file_path}")  
+    return config  # Return the merged configuration object  
+  
+# Load configurations from multiple files  
+config = load_configurations('./configs/app_settings.ini')  
+  
+# Function to access configuration values with optional type casting  
+def get_config_value(section, option, value_type=str):  
+    """Retrieve a configuration value with optional type casting."""  
+    try:  
+        # Retrieve and return the configuration value with the specified type  
+        if value_type == float:  
+            return config.getfloat(section, option)  
+        elif value_type == int:  
+            return config.getint(section, option)  
+        elif value_type == bool:  
+            return config.getboolean(section, option)  
+        else:  
+            return config.get(section, option)  
+    except (configparser.NoSectionError, configparser.NoOptionError) as e:  
+        # Print an error message and return None if the section or option is not found  
+        print(f"Error reading config for section '{section}', option '{option}': {e}")  
+        return None  
+
+# OPENAI Configurations
+openai_api_type = get_config_value('openai_config', 'openai_api_type')
+temperature = get_config_value('openai_config', 'temperature', value_type=float)
+
+# POSTGRES Configurations
+pgschema = get_config_value('postgres', 'schema')
+
+# DATA LAKE Configurations
+log_folder = get_config_value('blob', 'log_folder')
+
+# MONGO
+mongo_db = config.get('mongodb', 'mongo_db_name')
+conversation_collection = config.get('mongodb', 'conv_collection')
+
+mongo_db_prompts = config.get('mongodb', 'mongo_db_name_prompts')
+collection_prompts = config.get('mongodb', 'collection_name_prompts')
+
+# GENERIC Configurations
+assistant_type = get_config_value('generic', 'assistant_type')
+assistant_flag = config.get('generic', 'assistant_flag')
+
+# MESSAGES Configurations
+error_msg = get_config_value('standardMessage', 'error_message')
+rate_limit_error_message = get_config_value('openaiErrorMessage', 'rate_limit_error_message')
+api_timeout_error_message = get_config_value('openaiErrorMessage', 'api_timeout_error_message')
+internal_server_error_message = get_config_value('openaiErrorMessage', 'internal_server_error_message')
+authentication_error_message = get_config_value('openaiErrorMessage', 'authentication_error_message')
+api_connection_error_message = get_config_value('openaiErrorMessage', 'api_connection_error_message')
+content_filter_message = get_config_value('openaiErrorMessage', 'content_filter_message')
+
+# PromptFactory
+app_name = get_config_value('promptFactory','app_name')
+app_type = get_config_value('promptFactory','app_type')
+
+# TEST Mode
+test_mode = get_config_value("testMode", "test_mode", value_type= bool)
+
+cache delete-
+
+# Importing necessary libraries  
+import os 
+import shutil  
+  
+# Function to delete a specific target folder within a root directory  
+def delete_folder(root_dir, target_folder):  
+    """Recursively delete a folder named target_folder within the directory tree rooted at root_dir."""  
+    # Walk through the directory tree, starting from the root_dir  
+    for root, dirs, files in os.walk(root_dir, topdown=False):  
+        # Check if the target_folder is in the current directory's subdirectories  
+        if target_folder in dirs:  
+            # Construct the full path to the target folder  
+            folder_path = os.path.join(root, target_folder)  
+            # Remove the target folder and all its contents  
+            shutil.rmtree(folder_path)  
+  
+# Deleting Cache Before Run  
+# List of directory names to delete  
+del_dir = ['__pycache__']  
+# Iterate over the list of directories to delete  
+for dirs in del_dir:  
+    # Call delete_folder function to delete the directory from the current working directory  
+    delete_folder(os.getcwd(), dirs)  
+    # Print a confirmation message  
+    print(f"** Deleted {dirs}.")  
+
+
+helper-
+
+# Importing necessary libraries  
+from utils.config_reader import * 
+import json
+  
+# Function to calculate the response time between two timestamps  
+def get_response_time(start_time, end_time):  
+    """Calculate the response time between start_time and end_time."""  
+    # Calculate the difference between end_time and start_time  
+    bot_time = end_time - start_time  
+    # Format the response time based on the duration  
+    response_time = "{:.2f} seconds".format(  
+        bot_time) if bot_time < 60 else "{} minutes {:.2f} seconds".format(int(bot_time // 60), bot_time % 60)  
+    return response_time  # Return the formatted response time 
+  
+# Loading config files
+def load_json_config(logger, file_path: str):  
+    """ Loads a JSON configuration file from the specified file path. """  
+    try:  
+        # Open and read the JSON configuration file  
+        with open(file_path, 'r') as config_file:  
+            return json.load(config_file)  
+    except FileNotFoundError:  
+        # Log an error if the configuration file is not found  
+        logger.log_error(f"ERROR: Configuration file {file_path} not found.")  
+        return None  
+    except json.JSONDecodeError:  
+        # Log an error if there is a JSON decoding error  
+        logger.log_error(f"ERROR: Error decoding JSON from the configuration file {file_path}.")  
+        return None  
+
+# Function to convert a list of conversation entries to a formatted string
+def conversation_formatter(conversation_messages):  
+    """Convert a list of conversation messages to a formatted string."""  
+    # Initialize a list to accumulate formatted conversation entries  
+    formatted_entries = []  
+      
+    # Iterate over each entry in the conversation_messages list  
+    for entry in conversation_messages:  
+        if entry['role'] == "ASSISTANT":  
+            formatted_entries.append(f"USER: {entry['message']['rephrased_question']}")  
+            formatted_entries.append(f"ASSISTANT: {entry['message']['response']}")  
+      
+    # Join the formatted entries with newlines and return the result  
+    return "\n".join(formatted_entries) 
+
+
+class PromptInitializer:
+    """
+    For intializing the prompts in each chain.
+    """
+    def __init__(self, prompts_dict):
+        # Initializes the Prompt object with the given prompts dictionary.
+        self.prompts = prompts_dict
+        self.guardrails = prompts_dict['Guardrails']
+        self.tone_of_voice = prompts_dict['Tone of voice']
+        self.personality = prompts_dict['Personality']
+
+    def get_product_prompts(self):
+        # Returns product-related prompts
+        return {
+            'role' : self.prompts['Product Role'],
+            'guardrails' : self.guardrails,
+            'tone_of_voice' : self.tone_of_voice,
+            'personality' : self.personality,
+            'product_prompt_template' : self.prompts['Product Finder']
+        }
+        
+    def get_recipe_prompts(self):
+        # Returns recipe-related prompts.
+        return {
+            'role' : self.prompts['Recipe Role'],
+            'guardrails' : self.guardrails,
+            'tone_of_voice' : self.tone_of_voice,
+            'personality' : self.personality,
+            'recipe_prompt_template' : self.prompts['Recipe Finder']
+        }
+
+    def get_basket_prompts(self):
+        # Returns basket-related prompts.
+        return {
+            'role' : self.prompts['Basket Role'],
+            'guardrails' : self.guardrails,
+            'tone_of_voice' : self.tone_of_voice,
+            'personality' : self.personality,
+            'basket_prompt_template' : self.prompts['Basket']
+        }
+
+    def get_default_prompts(self):
+        # Returns default prompts.
+        return {
+            'role' : self.prompts['Global Role'],
+            'guardrails' : self.guardrails,
+            'tone_of_voice' : self.tone_of_voice,
+            'personality' : self.personality,
+            'default_prompt_template' : self.prompts['Default']
+        }
+
+    def get_intent_prompt(self):
+        # Returns intent prompt
+        return {
+            'intent_prompt_template' : self.prompts['Intent']
+        }
+
+    def get_rephraser_prompt(self):
+        # Returns rephraser prompt
+        return {
+            'intelliphrase_prompt_template' : self.prompts['Rephraser']
+        }
+
+
+prompt manager-
+
+# Importing necessary libraries
+import pymongo
+from datetime import datetime
+from utils.session_logger import SessionLogger
+from utils.config_reader import *
+from clients.conversation_manager_client import mongo_client
+
+class PromptsManager:
+    def __init__(self):        
+        # Initialize prompts to None
+        self.prompts = None
+        
+    def _connect_to_mongo_collection(self):
+        try:
+            # Establish a connection to MongoDB Collection
+            self.db = mongo_client.mongo_db_connection[mongo_db_prompts]
+            self.collection = self.db[collection_prompts]
+            return True
+        except Exception as e:
+            # Log error if connection to MongoDB fails
+            self.logger.log_error(f"ERROR:(PromptsFetch) Failed to get the prompts collection:{e}")
+            return None
+
+    def load_prompts(self):
+        """Retrieve prompts from the database based on app name, type"""
+        try:
+            # Check if MongoDB connection is established
+            if self._connect_to_mongo_collection() is not None:
+                # Define query to filter prompts by app name and type
+                query = {
+                    "app_name": app_name,
+                    "app_type": app_type
+                }
+                # Define projection to include only necessary fields
+                projection = {
+                    "_id": 0,
+                    "prompt_type": 1,
+                    "prompts": 1
+                }
+
+                # Fetch prompts from the database
+                prompt_docs = self.collection.find(query, projection)
+                # Process and store the fetched prompts
+                self.prompts = {_prompt['prompt_type']: _prompt["prompts"][-1]['prompt'] for _prompt in prompt_docs}
+        except Exception as e:
+            # Log error if fetching prompts fails
+            self.logger.log_error(f"ERROR:(PromptsFetch) Failed to fetch prompts from Database:{e}")
+
+    def init_app(self):        
+        # Initialize logger with user_id and session_id
+        self.logger = SessionLogger('PROMPTS.FETCH', datetime.now())
+        
+        # Load prompts from the database
+        self.load_prompts()
+        
+
+# Create an instance of PromptsManager
+prompts_manager = PromptsManager()
+secret manger-
+
+# Importing necessary libraries  
+import json 
+from azure.identity import DefaultAzureCredential  
+from azure.keyvault.secrets import SecretClient  
+  
+# Define a class to manage secrets from Azure Key Vault  
+class SecretsManager:  
+    def __init__(self, key_vault_uri: str, config_path: str):  
+        # Store the URI of the key vault and the path to the configuration file  
+        self.key_vault_uri = key_vault_uri  
+        self.config_path = config_path  
+        
+        # Set up the Azure credentials using the default method  
+        self.credential = DefaultAzureCredential()  
+        
+        # Create a client to interact with the Azure Key Vault using the provided URI and credentials  
+        self.client = SecretClient(vault_url=self.key_vault_uri, credential=self.credential)  
+        
+        # Initialize a dictionary to store the secrets  
+        self.secrets = {}  
+  
+    # Method to load secrets from the key vault based on a configuration file  
+    def load_secrets(self):  
+        # Open the configuration file in read mode  
+        with open(self.config_path, 'r') as config_file:  
+            # Parse the JSON configuration file  
+            config = json.load(config_file)  
+            
+            # Get the list of secret names from the configuration  
+            secret_names = config.get('secrets', {})  
+            
+            # Retrieve each secret from the key vault and store it in the secrets dictionary  
+            self.secrets = {name: self._get_secret(secret_name) for name, secret_name in secret_names.items()}  
+  
+    # Helper method to retrieve a secret from the key vault  
+    def _get_secret(self, secret_name: str):  
+        try:  
+            # Attempt to get the secret from the key vault  
+            secret = self.client.get_secret(secret_name)  
+            # Return the value of the secret  
+            return secret.value  
+        except Exception as e:  
+            # If there's an error, print it and return None  
+            print(f"Error retrieving secret {secret_name}: {e}")  
+            return None  
+  
+    # Method to get a secret by name from the loaded secrets  
+    def get(self, secret_name: str):  
+        # Return the secret value if it exists, otherwise return None  
+        return self.secrets.get(secret_name)
+    
+    # Method to get OpenAI Secrets
+    def initialize_openAI_secrets(self):
+        return {
+            'openai_api_key': self.secrets.get('AzureOpenAIKeySC'),
+            'azure_endpoint': self.secrets.get('AzureOpenAIEndpointSC'),
+            'openai_api_version': self.secrets.get('AzureOpenAIAPIVersionSC'),
+            'embedding_model': self.secrets.get('AzureOpenAIEmbeddingNameSC'),
+            'model_deployment_name4o': self.secrets.get('AzureOpenAIDeploymentName4oSC'),
+            'model_deployment_name35': self.secrets.get('AzureOpenAIDeploymentName35SC')
+        }
+        
+    # Method to get PostGres Secrets
+    def initialize_postgres_secrets(self):
+        return {
+            'pgusername': self.secrets.get('PGUser'),
+            'pgpassword': self.secrets.get('PGPassword'),
+            'pghostname': self.secrets.get('PGHostName'),
+            'pgdatabase': self.secrets.get('PGDatabase'),
+            'pgport': self.secrets.get('PGPort')
+        }
+    
+    # Method to get MongoDB Secrets
+    def initialize_mongodb_secrets(self):
+        return {
+            'mongo_conn': self.secrets.get('MongoConnectionString')
+        }
+    
+    # Method to get Redis Secrets
+    def initialize_redis_secrets(self):
+        return {
+            'redis_host': self.secrets.get('RedisHost'),
+            'redis_port': self.secrets.get('RedisPort'),
+            'redis_key': self.secrets.get('RedisKey')
+        }
+        
+    # Method to get Container Secrets
+    def initialize_container_secrets(self):
+        return {
+            'account_name': self.secrets.get('AzureBlobStorageName'),
+            'account_key': self.secrets.get('AzureBlobStorageKey'),
+            'container_name': self.secrets.get('ContainerName')
+        }
+session logger-
+
+# Importing necessary libraries  
+import logging 
+from clients.storage_client import CloudStorageClient   
+from utils.config_reader import assistant_type, log_folder  
+  
+# Define a custom logging handler that writes logs to Azure Blob Storage  
+class AzureBlobLoggerHandler(logging.Handler):  
+    """Custom logging handler that writes logs to Azure Blob Storage."""  
+      
+    def __init__(self, blob_name):  
+        """Initialize the handler with a specific blob name."""  
+        super().__init__()  
+        self.storage_client = CloudStorageClient()  # Initialize the storage client  
+        self.blob_client = self.storage_client.get_blob_client(blob_name)  # Get the blob client for the specified blob  
+        self.ensure_blob_exists()  # Ensure the blob exists when initializing the handler  
+  
+    def ensure_blob_exists(self):  
+        """Ensure the blob exists and create it if it doesn't."""  
+        try:  
+            # Check if the blob exists  
+            self.blob_client.get_blob_properties()  
+        except Exception as e:  
+            if "BlobNotFound" in str(e):  
+                try:  
+                    # Create an empty append blob  
+                    self.blob_client.create_append_blob()  
+                except Exception as create_exception:  
+                    print(f"Failed to create new blob: {create_exception}")  
+            else:  
+                print(f"Failed to check blob existence: {e}")  
+  
+    def emit(self, record):  
+        """Emit a log record to Azure Blob Storage."""  
+        message = self.format(record)  # Format the log record  
+        try:  
+            # Append the log message as a new block to the blob  
+            self.blob_client.append_block(message.encode('utf-8') + b'\n')  
+        except Exception as e:  
+            print(f"Failed to append log to Azure Blob Storage: {e}")  
+  
+# Class to handle session-based logging  
+class SessionLogger:  
+    """Class to handle logging for a specific user session."""  
+      
+    def __init__(self, user_id, session_id):  
+        """Initialize the session logger with user and session IDs."""  
+        self.user_id = user_id  # The ID of the user  
+        self.assistant_type = assistant_type  # The type of assistant from the configuration  
+        self.session_id = session_id  # The ID of the session  
+        self.logger = self.setup_logger()  # Set up the logger for this session  
+  
+    def setup_logger(self):  
+        """Set up and return a logger with an AzureBlobLoggerHandler."""  
+        # Create a unique logger name using the user_id and session_id  
+        logger_name = f'{self.user_id}_{self.session_id}'  
+        logger = logging.getLogger(logger_name)  # Get a logger with the unique name  
+        logger.setLevel(logging.DEBUG)  # Set the logging level to DEBUG  
+  
+        # Prevent adding multiple handlers to the logger if it already has handlers  
+        if not logger.handlers:  
+            # Define the blob name with a timestamp  
+            blob_name = f"{log_folder}/{self.user_id}/{self.assistant_type}_log_{self.session_id}.log"  
+            # Create an AzureBlobLoggerHandler  
+            azure_blob_handler = AzureBlobLoggerHandler(blob_name)  
+            azure_blob_handler.setLevel(logging.DEBUG)  # Set the handler's logging level to DEBUG  
+            # Define the format for the log messages  
+            formatter = logging.Formatter("%(asctime)s UTC %(levelname)s [%(module)s - %(funcName)s]: %(message)s")  
+            azure_blob_handler.setFormatter(formatter)  # Set the formatter for the handler  
+            # Add the handler to the logger  
+            logger.addHandler(azure_blob_handler)  
+  
+        return logger  # Return the configured logger  
+  
+    def log_info(self, message):  
+        """Log an informational message."""  
+        self.logger.info(message)  # Log the message with INFO level  
+  
+    def log_error(self, message):  
+        """Log an error message."""  
+        self.logger.error(message)  # Log the message with ERROR level 
+
+
+session manager-
+
+# Importing necessary libraries 
+from typing import Dict  
+from uuid import uuid4  
+from threading import Lock 
+from sqlalchemy import create_engine
+from sqlalchemy.engine.url import URL
+from sqlalchemy.exc import SQLAlchemyError 
+from utils.session_logger import SessionLogger
+from fastapi import HTTPException, status 
+from clients.conversation_manager_client import ConversationManagerClient
+from services.vector_retrievers import VectorRetriever
+from utils.config_reader import *
+from utils.helpers import load_json_config, PromptInitializer
+from utils.app_context_manager import app_context
+from utils.prompts_manager import prompts_manager 
+
+# A global dictionary to hold UserSession instances keyed by session ID  
+_sessions: Dict[str, 'UserSession'] = {}  
+  
+# A lock to ensure thread safety when accessing the _sessions dictionary  
+_sessions_lock = Lock()  
+
+class UserSession:  
+    """ A class to represent a user session with all necessary clients and session information. """  
+    def __init__(self, user_id: str, session_id: str,profile_name: str):  
+        self.user_id = user_id
+        self.session_id = session_id 
+        self.profile_name=profile_name 
+          
+        # Initialize client objects for the session
+        self.session_logger = SessionLogger(self.user_id, self.session_id)  
+        self.session_logger.log_info("INFO: (Session) User Session Initiated")
+        
+        # Fetch PostgreSQL secrets
+        self.secrets_postgres = app_context.secrets_manager.initialize_postgres_secrets()
+        # Store the fetched PostgreSQL secrets as instance variables
+        self.__dict__.update(self.secrets_postgres) 
+        # Variable to store basket info
+        self.basket_status={"basket_recipe_ids":[],"basket_recipe_names":[],"basket_product_ids":[], "basket_product_names":[], "basket_quantity":'', "basket_value":''}
+        
+        # Fetching the prompts dictionary
+        self.prompts = prompts_manager.prompts
+        if self.prompts is None:  
+            self.session_logger.log_error("ERROR: (Session) User Session cannot be initiated. Failed to load prompts")  
+            raise HTTPException(status_code=500, detail="Failed to load prompts.")
+        
+        #Initializes the PromptInitializer object with the given prompts dictionary.
+        self.prompts_initializer = PromptInitializer(self.prompts)
+
+        # Setting up DB connection 
+        self.db_conn_url = URL.create("postgresql+psycopg2", 
+                                      username = self.pgusername, 
+                                      password = self.pgpassword,
+                                      host = self.pghostname, 
+                                      port = int(self.pgport), 
+                                      database = self.pgdatabase)
+        try:
+            self.pgengine = create_engine(self.db_conn_url)
+            self.pgconnect = self.pgengine.connect()
+        except SQLAlchemyError as e:
+            self.session_logger.log_error(f"ERROR: (Session) An error occurred while connecting to DB: {e}")     
+                
+        # Getting Conversation Manager
+        self.conversation_manager_client = ConversationManagerClient(self.user_id, self.session_id, self.session_logger)  
+        
+        # Getting Vector DB
+        self._retriever_config = load_json_config(self.session_logger,"./configs/retriever_config.json")                                          
+        self.recipe_vector_db = VectorRetriever(pgconnect= self.pgconnect, logger=self.session_logger).get_retriever(self._retriever_config,"RecipeMaestro")
+        self.product_vector_db = VectorRetriever(pgconnect= self.pgconnect, logger=self.session_logger).get_retriever(self._retriever_config,"ProductFinder")
+        
+        # Validating for conditions before initializing session 
+        session_error_message = "User Session cannot be initiated. Kindly check the logs."           
+        if self.conversation_manager_client is None: 
+            self.session_logger.log_error("ERROR: (Session) User Session cannot be initiated. Conversation manager client is None")  
+            raise HTTPException(status_code=500, detail=session_error_message)  
+          
+        if self.recipe_vector_db is None:  
+            self.session_logger.log_error("ERROR: (Session) User Session cannot be initiated. Recipe vector database is None")  
+            raise HTTPException(status_code=500, detail=session_error_message)  
+          
+        if self.product_vector_db is None:  
+            self.session_logger.log_error("ERROR: (Session) User Session cannot be initiated. Product vector database is None")  
+            raise HTTPException(status_code=500, detail=session_error_message)  
+
+    def _initialize_secrets(self, secrets_manager):  
+        """Fetches configuration from the secrets manager."""  
+        self.pgusername = secrets_manager.get(secret_name='PGUser')  
+        self.pgpassword = secrets_manager.get(secret_name='PGPassword')  
+        self.pghostname = secrets_manager.get(secret_name='PGHostName')  
+        self.pgdatabase = secrets_manager.get(secret_name='PGDatabase')  
+        self.pgport = secrets_manager.get(secret_name='PGPort')   
+    
+def create_user_session(user_id: str,profile_name: str) -> str:  
+    """ Create a new user session and store it in the global sessions dictionary. """  
+    session_id = str(uuid4())  
+    with _sessions_lock:  
+        _sessions[session_id] = UserSession(user_id, session_id, profile_name)
+    return session_id  
+  
+def get_user_session(session_id: str) -> UserSession:  
+    """ Retrieve a user session from the global sessions dictionary. """  
+    with _sessions_lock:
+        user_session = _sessions.get(session_id)  
+        if user_session is None:  
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")  
+        return user_session
+
+def get_profile_name(session_id: str):
+    with _sessions_lock:
+        profile_name=_sessions[session_id].profile_name
+        return profile_name
+    
+def delete_user_session(session_id: str) :  
+    """ Delete a user session from the global sessions dictionary. """  
+    with _sessions_lock:  
+        if session_id in _sessions:  
+            session_obj = _sessions[session_id]
+            # Checking if the DB connection is active, then closing it
+            if session_obj.pgconnect is not None and not session_obj.pgconnect.closed:
+                session_obj.session_logger.log_info("INFO: Closing the active DB Session before closing user session.")
+                session_obj.pgconnect.close()
+            del _sessions[session_id]
+            return True
+        else:  
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found") 
